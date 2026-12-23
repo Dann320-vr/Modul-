@@ -1,0 +1,6 @@
+{
+  "name": "CabDeck",
+  "description": "A private, local-only truck sound effect soundboard and MP3-style player with built-in truck audio and custom file support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
