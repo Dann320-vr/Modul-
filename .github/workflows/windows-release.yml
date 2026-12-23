@@ -21,11 +21,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install and build web app
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Stage build for Electron
@@ -36,8 +36,10 @@ jobs:
 
       - name: Install Electron packager and build Windows EXE
         working-directory: electron
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run dist:win
 
       - name: Upload Windows EXE artifacts

@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "CabDeck — Windows desktop wrapper for CabDeck MIDI & Slicer studio",
+  "author": "CabDeck",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
@@ -23,10 +24,11 @@
       "preload.cjs",
       "wsServer.mjs",
       "icon.png",
+      "icon.ico",
       "dist/**/*"
     ],
     "win": {
-      "icon": "icon.png",
+      "icon": "icon.ico",
       "target": [
         {
           "target": "portable",

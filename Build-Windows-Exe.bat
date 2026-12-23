@@ -32,8 +32,9 @@ if errorlevel 1 goto :fail
 
 echo.
 echo [4/4] Packaging Windows .exe files (Portable + Installer)...
+set "CSC_IDENTITY_AUTO_DISCOVERY=false"
 pushd electron
-call npm install
+call npm install --no-audit --no-fund
 if errorlevel 1 (
   popd
   goto :fail
