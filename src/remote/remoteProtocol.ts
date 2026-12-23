@@ -1,4 +1,4 @@
-import type { TeloletVoiceMode } from '../types/sound';
+export type TeloletVoiceMode = 'built-in' | 'slicer';
 
 export interface RemoteSongSummary {
   id: string;

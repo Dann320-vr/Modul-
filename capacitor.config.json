@@ -1,0 +1,9 @@
+{
+  "appId": "com.cabdeck.remote",
+  "appName": "CabDeck Remote",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}
