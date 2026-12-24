@@ -65,7 +65,15 @@ export type RemoteCommand =
   | { action: 'setReverbMix'; wetPct: number; decaySec?: number }
   | { action: 'noteOn'; note: number; velocity?: number }
   | { action: 'noteOff'; note: number }
-  | { action: 'triggerKey'; note: number; durationMs?: number };
+  | { action: 'triggerKey'; note: number; durationMs?: number }
+  | {
+      action: 'uploadMidi';
+      name: string;
+      fileName: string;
+      dataBase64: string;
+      bpm?: number;
+      durationSec?: number;
+    };
 
 export interface RemoteBridgeStatus {
   available: boolean;
@@ -177,6 +185,30 @@ export function parseRemoteCommand(raw: unknown): RemoteCommand | null {
       if (note === null) return null;
       const durationMs = clampNumber(msg.durationMs, 40, 5000) ?? 320;
       return { action, note: Math.round(note), durationMs: Math.round(durationMs) };
+    }
+
+    case 'uploadMidi': {
+      if (
+        typeof msg.name !== 'string' ||
+        typeof msg.fileName !== 'string' ||
+        typeof msg.dataBase64 !== 'string' ||
+        msg.name.trim().length === 0 ||
+        msg.dataBase64.length === 0 ||
+        msg.dataBase64.length > 2_000_000
+      ) {
+        return null;
+      }
+      const bpm = msg.bpm !== undefined ? clampNumber(msg.bpm, 20, 400) ?? undefined : undefined;
+      const durationSec =
+        msg.durationSec !== undefined ? clampNumber(msg.durationSec, 0, 36000) ?? undefined : undefined;
+      return {
+        action,
+        name: msg.name.trim().slice(0, 120),
+        fileName: msg.fileName.trim().slice(0, 160),
+        dataBase64: msg.dataBase64,
+        bpm: bpm !== undefined ? Math.round(bpm) : undefined,
+        durationSec,
+      };
     }
 
     default:

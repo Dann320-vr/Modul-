@@ -1,8 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
   Code2,
   Keyboard,
   Link2Off,
@@ -13,8 +11,10 @@ import {
   SkipBack,
   SkipForward,
   Square,
+  Upload,
 } from 'lucide-react';
 import { ANDROID_KOTLIN_REMOTE_TEMPLATE } from '../remote/androidKotlinTemplate';
+import { parseUploadedMidiBytes, type ParsedMobileMidi } from '../remote/midiFileParser';
 import {
   getDefaultRemoteHost,
   getSavedRemotePin,
@@ -24,10 +24,11 @@ import {
 import {
   formatTimeMmSs,
   getAdjacentSongId,
+  getDefaultKeyboardSliderIndex,
+  getKeyboardStartNoteBySlider,
   isBlackKey,
+  KEYBOARD_SLIDER_START_NOTES,
   midiNoteToName,
-  PIANO_MAX_NOTE,
-  PIANO_MIN_NOTE,
   stepBpm,
 } from '../remote/remoteNavigation';
 import type { RemoteSongSummary, RemoteStatePayload } from '../remote/remoteProtocol';
@@ -37,14 +38,6 @@ interface PhoneRemoteViewProps {
 }
 
 const KEYBOARD_SPAN = 15; // 15-key chromatic view (C to D+1) for mobile thumb play
-
-const PREVIEW_SONGS: RemoteSongSummary[] = [
-  { id: 'preview-1', name: 'Basuri V3 Highway Call', bpm: 128, durationSec: 36, noteCount: 94, minNote: 48, maxNote: 72 },
-  { id: 'preview-2', name: 'Bansuri Pantura Mix', bpm: 136, durationSec: 44, noteCount: 128, minNote: 48, maxNote: 76 },
-  { id: 'preview-3', name: 'Alzifa Nocturne Lead', bpm: 122, durationSec: 32, noteCount: 82, minNote: 50, maxNote: 74 },
-  { id: 'preview-4', name: 'Java Express Fanfare', bpm: 140, durationSec: 41, noteCount: 112, minNote: 48, maxNote: 79 },
-  { id: 'preview-5', name: 'Telolet Jaya Melody', bpm: 130, durationSec: 38, noteCount: 96, minNote: 48, maxNote: 72 },
-];
 
 export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
   const clientRef = useRef<PhoneRemoteClient | null>(null);
@@ -63,21 +56,28 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
   });
   const [remoteState, setRemoteState] = useState<RemoteStatePayload | null>(null);
 
-  // Interactive local preview state when not connected to a live PC host
-  const [previewSongId, setPreviewSongId] = useState<string>(PREVIEW_SONGS[0].id);
-  const [previewBpmBySong, setPreviewBpmBySong] = useState<Record<string, number>>({});
-  const [previewPlaying, setPreviewPlaying] = useState(false);
-  const [previewPosSec, setPreviewPosSec] = useState(0);
-  const [previewActiveNotes, setPreviewActiveNotes] = useState<number[]>([]);
+  // Mobile-uploaded MIDI tracks (empty by default when disconnected)
+  const [mobileSongs, setMobileSongs] = useState<ParsedMobileMidi[]>([]);
+  const [selectedMobileId, setSelectedMobileId] = useState<string | null>(null);
+  const [mobileBpmBySong, setMobileBpmBySong] = useState<Record<string, number>>({});
+  const [mobilePlaying, setMobilePlaying] = useState(false);
+  const [mobilePosSec, setMobilePosSec] = useState(0);
+  const [localActiveNotes, setLocalActiveNotes] = useState<number[]>([]);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const [showKeyboard, setShowKeyboard] = useState(false);
-  const [octaveOffset, setOctaveOffset] = useState(0);
+  const [keyboardSliderIdx, setKeyboardSliderIdx] = useState<number>(() =>
+    getDefaultKeyboardSliderIndex(48)
+  );
   const [showPairingForm, setShowPairingForm] = useState(false);
   const [copiedKotlin, setCopiedKotlin] = useState(false);
 
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pressedNotesRef = useRef(new Set<number>());
   const bpmHoldTimerRef = useRef<number | null>(null);
-  const bpmLiveRef = useRef(128);
+  const bpmLiveRef = useRef(120);
+  const syncedUploadIdsRef = useRef(new Set<string>());
 
   useEffect(() => {
     const unsubConn = client.subscribeConnection(setConn);
@@ -96,40 +96,74 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
 
   const isConnected = conn.state === 'connected';
 
-  // Local preview playback ticker when disconnected from PC
-  const activePreviewSong = useMemo(
-    () => PREVIEW_SONGS.find((s) => s.id === previewSongId) ?? PREVIEW_SONGS[0],
-    [previewSongId]
+  useEffect(() => {
+    if (conn.state === 'connected') {
+      setShowPairingForm(false);
+    }
+  }, [conn.state]);
+
+  // Auto-sync any queued mobile MIDI uploads once PC connects
+  useEffect(() => {
+    if (!isConnected || mobileSongs.length === 0) return;
+    let pushedCount = 0;
+    for (const song of mobileSongs) {
+      if (syncedUploadIdsRef.current.has(song.id)) continue;
+      const sent = client.sendCommand({
+        action: 'uploadMidi',
+        name: song.name,
+        fileName: song.fileName,
+        dataBase64: song.dataBase64,
+        bpm: song.bpm,
+        durationSec: song.durationSec,
+      });
+      if (sent) {
+        syncedUploadIdsRef.current.add(song.id);
+        pushedCount++;
+      }
+    }
+    if (pushedCount > 0) {
+      setUploadNotice(`Sent ${pushedCount} MIDI ${pushedCount === 1 ? 'file' : 'files'} to CabDeck PC`);
+    }
+  }, [isConnected, mobileSongs, client]);
+
+  const activeMobileSong = useMemo(
+    () => mobileSongs.find((s) => s.id === selectedMobileId) ?? mobileSongs[0] ?? null,
+    [mobileSongs, selectedMobileId]
   );
 
+  // Local playback progress ticker when playing a mobile-uploaded MIDI offline
   useEffect(() => {
-    if (isConnected || !previewPlaying) return;
+    if (isConnected || !mobilePlaying || !activeMobileSong) return;
     const timer = window.setInterval(() => {
-      setPreviewPosSec((prev) => {
+      setMobilePosSec((prev) => {
         const next = prev + 0.25;
-        if (next >= activePreviewSong.durationSec) {
-          setPreviewPlaying(false);
+        if (next >= activeMobileSong.durationSec) {
+          setMobilePlaying(false);
           return 0;
         }
         return next;
       });
     }, 250);
     return () => window.clearInterval(timer);
-  }, [isConnected, previewPlaying, activePreviewSong.durationSec]);
+  }, [isConnected, mobilePlaying, activeMobileSong]);
 
-  const songs = isConnected ? (remoteState?.songs ?? []) : PREVIEW_SONGS;
-  const selectedSongId = isConnected ? (remoteState?.selectedSongId ?? null) : activePreviewSong.id;
+  const songs: RemoteSongSummary[] = isConnected ? (remoteState?.songs ?? []) : mobileSongs;
+  const selectedSongId = isConnected
+    ? (remoteState?.selectedSongId ?? null)
+    : (activeMobileSong?.id ?? null);
   const currentSongName = isConnected
     ? (remoteState?.songName ?? 'No MIDI Loaded')
-    : activePreviewSong.name;
+    : (activeMobileSong?.name ?? 'Not Connected');
   const currentBpm = isConnected
     ? (remoteState?.bpm ?? 120)
-    : (previewBpmBySong[activePreviewSong.id] ?? activePreviewSong.bpm);
-  const currentPosSec = isConnected ? (remoteState?.positionSec ?? 0) : previewPosSec;
+    : activeMobileSong
+      ? (mobileBpmBySong[activeMobileSong.id] ?? activeMobileSong.bpm)
+      : 120;
+  const currentPosSec = isConnected ? (remoteState?.positionSec ?? 0) : mobilePosSec;
   const currentDurationSec = isConnected
     ? (remoteState?.durationSec ?? 0)
-    : activePreviewSong.durationSec;
-  const isPlaying = isConnected ? Boolean(remoteState?.isPlaying) : previewPlaying;
+    : (activeMobileSong?.durationSec ?? 0);
+  const isPlaying = isConnected ? Boolean(remoteState?.isPlaying) : mobilePlaying;
   const isPaused = isConnected ? Boolean(remoteState?.isPaused) : false;
 
   useEffect(() => {
@@ -143,7 +177,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
       }
     }
     pressedNotesRef.current.clear();
-    setPreviewActiveNotes([]);
+    setLocalActiveNotes([]);
   }, [client, isConnected]);
 
   const stopBpmRepeat = useCallback(() => {
@@ -169,15 +203,14 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
   }, [releaseAllRemoteKeys, stopBpmRepeat]);
 
   const activeNotesSet = useMemo(
-    () => new Set(isConnected ? (remoteState?.activeNotes ?? []) : previewActiveNotes),
-    [isConnected, remoteState?.activeNotes, previewActiveNotes]
+    () => new Set(isConnected ? (remoteState?.activeNotes ?? []) : localActiveNotes),
+    [isConnected, remoteState?.activeNotes, localActiveNotes]
   );
 
-  const keyboardStartNote = useMemo(() => {
-    const base = isConnected ? (remoteState?.baseNote ?? 48) : 48;
-    const raw = base + octaveOffset * 12;
-    return Math.max(PIANO_MIN_NOTE, Math.min(PIANO_MAX_NOTE - KEYBOARD_SPAN + 1, raw));
-  }, [isConnected, remoteState?.baseNote, octaveOffset]);
+  const keyboardStartNote = useMemo(
+    () => getKeyboardStartNoteBySlider(keyboardSliderIdx),
+    [keyboardSliderIdx]
+  );
 
   const keyboardLayout = useMemo(() => {
     const whiteKeys: number[] = [];
@@ -200,9 +233,9 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
       client.sendCommand({ action: 'selectSong', songId });
       return;
     }
-    setPreviewPlaying(false);
-    setPreviewPosSec(0);
-    setPreviewSongId(songId);
+    setMobilePlaying(false);
+    setMobilePosSec(0);
+    setSelectedMobileId(songId);
   };
 
   const handleStepSong = (direction: -1 | 1) => {
@@ -219,10 +252,12 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
       client.sendCommand({ action: 'setBpm', bpm: nextBpm });
       return;
     }
-    setPreviewBpmBySong((prev) => ({
-      ...prev,
-      [activePreviewSong.id]: nextBpm,
-    }));
+    if (activeMobileSong) {
+      setMobileBpmBySong((prev) => ({
+        ...prev,
+        [activeMobileSong.id]: nextBpm,
+      }));
+    }
   };
 
   const handlePlayStop = () => {
@@ -230,11 +265,12 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
       client.sendCommand({ action: 'playStop' });
       return;
     }
-    if (previewPlaying) {
-      setPreviewPlaying(false);
-      setPreviewPosSec(0);
+    if (!activeMobileSong) return;
+    if (mobilePlaying) {
+      setMobilePlaying(false);
+      setMobilePosSec(0);
     } else {
-      setPreviewPlaying(true);
+      setMobilePlaying(true);
     }
   };
 
@@ -252,7 +288,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
     if (isConnected) {
       client.sendCommand({ action: 'noteOn', note, velocity: 0.9 });
     } else {
-      setPreviewActiveNotes(Array.from(pressedNotesRef.current));
+      setLocalActiveNotes(Array.from(pressedNotesRef.current));
     }
   };
 
@@ -262,7 +298,63 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
     if (isConnected) {
       client.sendCommand({ action: 'noteOff', note });
     } else {
-      setPreviewActiveNotes(Array.from(pressedNotesRef.current));
+      setLocalActiveNotes(Array.from(pressedNotesRef.current));
+    }
+  };
+
+  const handleMobileMidiUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files;
+    if (!files || files.length === 0) return;
+    setUploadError(null);
+    setUploadNotice(null);
+
+    const parsedList: ParsedMobileMidi[] = [];
+    const errors: string[] = [];
+
+    for (const file of Array.from(files)) {
+      try {
+        const buffer = await file.arrayBuffer();
+        const parsed = parseUploadedMidiBytes(file.name, new Uint8Array(buffer));
+        parsedList.push(parsed);
+      } catch (err) {
+        errors.push(`${file.name}: ${err instanceof Error ? err.message : 'Invalid MIDI file'}`);
+      }
+    }
+
+    event.target.value = '';
+
+    if (errors.length > 0) {
+      setUploadError(errors[0]);
+    }
+    if (parsedList.length === 0) return;
+
+    if (isConnected) {
+      let sentCount = 0;
+      for (const midi of parsedList) {
+        const sent = client.sendCommand({
+          action: 'uploadMidi',
+          name: midi.name,
+          fileName: midi.fileName,
+          dataBase64: midi.dataBase64,
+          bpm: midi.bpm,
+          durationSec: midi.durationSec,
+        });
+        if (sent) {
+          syncedUploadIdsRef.current.add(midi.id);
+          sentCount++;
+        }
+      }
+      if (sentCount > 0) {
+        setUploadNotice(`Uploaded ${sentCount} MIDI ${sentCount === 1 ? 'file' : 'files'} to PC`);
+      }
+    } else {
+      setMobileSongs((prev) => [...prev, ...parsedList]);
+      setSelectedMobileId(parsedList[0].id);
+      setMobilePlaying(false);
+      setMobilePosSec(0);
+      setUploadNotice(
+        `Added ${parsedList.length} MIDI ${parsedList.length === 1 ? 'file' : 'files'} (will sync when PC pairs)`
+      );
     }
   };
 
@@ -282,16 +374,36 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
       : 0;
 
   const isPlayingOrPaused = isPlaying || isPaused;
-  const statusLabel = isPlaying ? 'Playing' : isPaused ? 'Paused' : 'Stopped';
+  const statusLabel = !isConnected
+    ? activeMobileSong
+      ? mobilePlaying
+        ? 'Playing (Mobile)'
+        : 'Queued'
+      : 'Disconnected'
+    : isPlaying
+      ? 'Playing'
+      : isPaused
+        ? 'Paused'
+        : 'Stopped';
 
   return (
-    <div className="flex min-h-[100dvh] flex-col items-center justify-center bg-[#0E1013] text-[#F4F5F7] sm:p-6">
+    <div className="relative flex min-h-[100dvh] flex-col items-center justify-center overflow-hidden bg-[#0E1013] text-[#F4F5F7] sm:p-6">
+      {/* Blurred Fullscreen Workshop Background Photo */}
+      <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden="true">
+        <img
+          src="./assets/aistudio/crg_0c0d75ab.jpg"
+          alt=""
+          className="h-full w-full scale-105 object-cover blur-[5px]"
+        />
+        <div className="absolute inset-0 bg-[#0E1013]/72" />
+      </div>
+
       {/* Phone Frame Container on desktop; full-bleed on mobile */}
-      <div className="flex min-h-[100dvh] w-full flex-col bg-[#0E1013] sm:min-h-[760px] sm:max-w-[430px] sm:rounded-[28px] sm:border sm:border-white/[0.1] sm:shadow-2xl sm:overflow-hidden">
+      <div className="relative z-10 flex min-h-[100dvh] w-full flex-col bg-[#0E1013]/45 backdrop-blur-[2px] sm:min-h-[760px] sm:max-w-[430px] sm:overflow-hidden sm:rounded-[28px] sm:border sm:border-white/[0.12] sm:shadow-2xl">
         {/* Compact Header Bar */}
-        <header className="border-b border-white/[0.06] bg-[#16191E]/95 px-4 py-2.5 backdrop-blur-md">
+        <header className="border-b border-white/[0.08] bg-[#16191E]/85 px-4 py-2.5 backdrop-blur-md">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-display text-lg font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap">
+            <span className="font-display whitespace-nowrap text-lg font-bold tracking-tight text-[#F4F5F7]">
               CabDeck Remote
             </span>
 
@@ -300,7 +412,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
                 type="button"
                 onClick={copyKotlinCode}
                 title="Copy Android Studio Kotlin layout code"
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0E1013] px-2.5 text-xs font-medium text-[#D1D5DB] hover:bg-[#1D2128]"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#0E1013]/85 px-2.5 text-xs font-medium text-[#D1D5DB] hover:bg-[#1D2128]"
               >
                 {copiedKotlin ? (
                   <>
@@ -318,7 +430,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
               <button
                 type="button"
                 onClick={() => setShowPairingForm((v) => !v)}
-                className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0E1013] px-3 font-mono text-xs tabular-nums hover:bg-[#1D2128]"
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/[0.1] bg-[#0E1013]/85 px-3 font-mono text-xs tabular-nums hover:bg-[#1D2128]"
               >
                 <span
                   className={
@@ -342,7 +454,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
           {showPairingForm && (
             <section
               aria-label="PC connection pairing"
-              className="rounded-2xl border border-white/[0.08] bg-[#16191E] p-3.5 space-y-2.5"
+              className="space-y-2.5 rounded-2xl border border-white/[0.1] bg-[#16191E]/88 p-3.5 backdrop-blur-md"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#E5E7EB]">
@@ -366,18 +478,23 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  client.connect(hostInput, pinInput);
-                  setShowPairingForm(false);
+                  const normalized = client.connect(hostInput, pinInput);
+                  if (normalized) {
+                    setHostInput(normalized);
+                  }
                 }}
                 className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_110px_auto]"
               >
                 <input
                   type="text"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   aria-label="PC host address"
                   placeholder="192.168.1.100:3840"
                   value={hostInput}
                   onChange={(e) => setHostInput(e.target.value)}
-                  className="h-10 rounded-xl border border-white/[0.08] bg-[#0E1013] px-3 font-mono text-xs text-[#F4F5F7] focus-visible:outline-2 focus-visible:outline-amber-500"
+                  className="h-10 rounded-xl border border-white/[0.1] bg-[#0E1013]/90 px-3 font-mono text-xs text-[#F4F5F7] focus-visible:outline-2 focus-visible:outline-amber-500"
                 />
                 <input
                   type="text"
@@ -386,29 +503,40 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
                   placeholder="6-digit PIN"
                   value={pinInput}
                   onChange={(e) => setPinInput(e.target.value)}
-                  className="h-10 rounded-xl border border-white/[0.08] bg-[#0E1013] px-2 text-center font-mono text-sm tracking-widest text-amber-400 focus-visible:outline-2 focus-visible:outline-amber-500"
+                  className="h-10 rounded-xl border border-white/[0.1] bg-[#0E1013]/90 px-2 text-center font-mono text-sm tracking-widest text-amber-400 focus-visible:outline-2 focus-visible:outline-amber-500"
                 />
                 <button
                   type="submit"
                   disabled={!hostInput.trim() || !pinInput.trim()}
                   className="h-10 rounded-xl bg-amber-500 px-3.5 text-xs font-semibold text-[#0E1013] transition-colors hover:bg-amber-400 disabled:opacity-50"
                 >
-                  Connect
+                  {conn.state === 'connecting' ? 'Connecting...' : 'Connect'}
                 </button>
               </form>
 
               {conn.error && (
-                <p role="alert" className="text-xs text-red-400">
+                <p role="alert" className="text-xs leading-relaxed text-red-400">
                   {conn.error}
                 </p>
               )}
             </section>
           )}
 
+          {!showPairingForm && conn.error && (
+            <button
+              type="button"
+              onClick={() => setShowPairingForm(true)}
+              role="alert"
+              className="w-full rounded-xl border border-red-500/35 bg-red-950/70 px-3.5 py-2 text-left text-xs leading-relaxed text-red-200 backdrop-blur-sm"
+            >
+              {conn.error}
+            </button>
+          )}
+
           {/* 1. Top Box: Song Title & Live Status */}
           <section
             aria-label="Current song title"
-            className="rounded-2xl border border-white/[0.08] bg-[#16191E] p-4"
+            className="rounded-2xl border border-white/[0.1] bg-[#16191E]/85 p-4 backdrop-blur-md"
           >
             <h1 className="font-display truncate text-2xl font-bold tracking-tight text-[#F4F5F7]">
               {currentSongName}
@@ -423,14 +551,8 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
               <span className={isPlaying ? 'text-emerald-400' : 'text-[#9CA3AF]'}>
                 {statusLabel}
               </span>
-              {!isConnected && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-[#6B7280]">Preview</span>
-                </>
-              )}
             </div>
-            <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[#0E1013]">
+            <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[#0E1013]/85">
               <div
                 className="h-full bg-amber-500 transition-[width] duration-150"
                 style={{ width: `${progressPct}%` }}
@@ -438,24 +560,62 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
             </div>
           </section>
 
-          {/* 2. Middle Box: Song List and Can Select */}
+          {/* 2. Middle Box: Song List and Upload MIDI from Mobile */}
           <section
             aria-label="Song list"
-            className="flex min-h-[210px] flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#16191E]"
+            className="flex min-h-[210px] flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#16191E]/85 backdrop-blur-md"
           >
-            <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
-              <span className="text-xs font-semibold text-[#D1D5DB]">Song List</span>
-              <span className="font-mono text-xs text-[#9CA3AF] tabular-nums">
-                {songs.length} {songs.length === 1 ? 'song' : 'songs'}
-              </span>
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-[#D1D5DB]">Song List</span>
+                <span className="font-mono text-xs text-[#9CA3AF] tabular-nums">
+                  {songs.length} {songs.length === 1 ? 'song' : 'songs'}
+                </span>
+              </div>
+
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".mid,.midi,audio/midi,audio/x-midi"
+                  multiple
+                  aria-label="Upload MIDI file from mobile"
+                  onChange={handleMobileMidiUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/25"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Upload MIDI</span>
+                </button>
+              </div>
             </div>
 
-            <div className="flex-1 divide-y divide-white/[0.05] overflow-y-auto">
+            {uploadError && (
+              <p role="alert" className="border-b border-red-500/25 bg-red-950/60 px-4 py-2 text-xs text-red-300">
+                {uploadError}
+              </p>
+            )}
+            {uploadNotice && !uploadError && (
+              <p className="border-b border-emerald-500/20 bg-emerald-950/45 px-4 py-1.5 text-xs text-emerald-300">
+                {uploadNotice}
+              </p>
+            )}
+
+            <div className="flex-1 divide-y divide-white/[0.06] overflow-y-auto">
               {songs.length === 0 ? (
                 <div className="flex h-full min-h-[160px] flex-col items-center justify-center px-6 py-8 text-center">
                   <Music className="h-6 w-6 text-[#6B7280]" aria-hidden="true" />
                   <p className="mt-2 text-xs font-medium text-[#D1D5DB]">
-                    No MIDI songs loaded on PC yet
+                    {isConnected ? 'No MIDI songs loaded on PC yet' : 'Not connected — song list is empty'}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#9CA3AF]">
+                    {isConnected
+                      ? 'Tap Upload MIDI above to send a .mid file from your phone'
+                      : 'Pair PC above or tap Upload MIDI to load a .mid file'}
                   </p>
                 </div>
               ) : (
@@ -464,7 +624,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
                   const isSongPlaying = isSelected && isPlaying;
                   const rowBpm = isConnected
                     ? song.bpm
-                    : (previewBpmBySong[song.id] ?? song.bpm);
+                    : (mobileBpmBySong[song.id] ?? song.bpm);
                   return (
                     <button
                       key={song.id}
@@ -472,8 +632,8 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
                       onClick={() => handleSelectSong(song.id)}
                       className={`flex min-h-[54px] w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors ${
                         isSelected
-                          ? 'bg-amber-500/15 text-[#F4F5F7]'
-                          : 'text-[#D1D5DB] hover:bg-white/[0.04]'
+                          ? 'bg-amber-500/20 text-[#F4F5F7]'
+                          : 'text-[#D1D5DB] hover:bg-white/[0.05]'
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-3">
@@ -506,17 +666,17 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
             </div>
           </section>
 
-          {/* 3. Centered Keyboard Button & Expandable Playable Keyboard */}
+          {/* 3. Centered Keyboard Button & Expandable Slider Keyboard */}
           <div className="space-y-2.5">
             <div className="flex justify-center">
               <button
                 type="button"
                 aria-expanded={showKeyboard}
                 onClick={() => setShowKeyboard((v) => !v)}
-                className={`inline-flex h-11 min-w-[136px] items-center justify-center gap-2 rounded-xl border px-4 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-amber-500 ${
+                className={`inline-flex h-11 min-w-[136px] items-center justify-center gap-2 rounded-xl border px-4 text-xs font-semibold backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-amber-500 ${
                   showKeyboard
-                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
-                    : 'border-white/[0.1] bg-[#16191E] text-[#E5E7EB] hover:bg-[#1D2128]'
+                    ? 'border-amber-500/50 bg-amber-500/20 text-amber-300'
+                    : 'border-white/[0.12] bg-[#16191E]/85 text-[#E5E7EB] hover:bg-[#1D2128]'
                 }`}
               >
                 <Keyboard className="h-4 w-4" aria-hidden="true" />
@@ -527,32 +687,26 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
             {showKeyboard && (
               <section
                 aria-label="Remote wireless keyboard"
-                className="space-y-2 rounded-2xl border border-white/[0.08] bg-[#16191E] p-3"
+                className="space-y-2.5 rounded-2xl border border-white/[0.1] bg-[#16191E]/88 p-3 backdrop-blur-md"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setOctaveOffset((o) => Math.max(-4, o - 1))}
-                    aria-label="Lower octave"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#0E1013] text-[#E5E7EB] hover:bg-[#1D2128]"
-                  >
-                    <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                  <span className="font-mono text-xs text-[#9CA3AF] tabular-nums">
+                <div className="flex items-center gap-3 px-1">
+                  <span className="shrink-0 font-mono text-xs font-medium text-amber-400 tabular-nums">
                     {midiNoteToName(keyboardStartNote)} –{' '}
                     {midiNoteToName(keyboardStartNote + KEYBOARD_SPAN - 1)}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setOctaveOffset((o) => Math.min(4, o + 1))}
-                    aria-label="Higher octave"
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#0E1013] text-[#E5E7EB] hover:bg-[#1D2128]"
-                  >
-                    <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={KEYBOARD_SLIDER_START_NOTES.length - 1}
+                    step={1}
+                    value={keyboardSliderIdx}
+                    aria-label="Slide keyboard octave range"
+                    onChange={(e) => setKeyboardSliderIdx(Number(e.target.value))}
+                    className="h-2 w-full cursor-pointer accent-amber-500"
+                  />
                 </div>
 
-                <div className="relative h-28 select-none rounded-xl border border-white/[0.08] bg-[#0E1013] p-1">
+                <div className="relative h-28 select-none rounded-xl border border-white/[0.1] bg-[#0E1013]/90 p-1">
                   <div className="relative flex h-full w-full gap-[2px]">
                     {keyboardLayout.whiteKeys.map((note) => {
                       const isActive = activeNotesSet.has(note);
@@ -614,7 +768,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
           {/* 4. Bottom 5 Circular Controls: 2- (BPM-), 1- (Prev), Play/Stop, 1+ (Next), 2+ (BPM+) */}
           <section
             aria-label="Remote transport and BPM deck"
-            className="mt-auto flex items-center justify-around gap-1.5 rounded-2xl border border-white/[0.08] bg-[#16191E] px-3 py-4"
+            className="mt-auto flex items-center justify-around gap-1.5 rounded-2xl border border-white/[0.1] bg-[#16191E]/85 px-3 py-4 backdrop-blur-md"
           >
             {/* 2- : BPM Decrease */}
             <button
@@ -624,7 +778,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
               onPointerUp={stopBpmRepeat}
               onPointerLeave={stopBpmRepeat}
               onPointerCancel={stopBpmRepeat}
-              className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-full border border-white/[0.1] bg-[#0E1013] text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#1D2128]"
+              className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-full border border-white/[0.12] bg-[#0E1013]/90 text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#1D2128]"
             >
               <Minus className="h-4 w-4" aria-hidden="true" />
               <span className="font-mono text-[10px] text-[#9CA3AF]">BPM</span>
@@ -636,7 +790,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
               aria-label="Previous song"
               disabled={songs.length === 0}
               onClick={() => handleStepSong(-1)}
-              className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-[#1D2128] text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#262B34] disabled:opacity-40"
+              className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-white/[0.12] bg-[#1D2128]/90 text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#262B34] disabled:opacity-40"
             >
               <SkipBack className="h-4 w-4 fill-current" aria-hidden="true" />
             </button>
@@ -645,8 +799,9 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
             <button
               type="button"
               aria-label={isPlayingOrPaused ? 'Stop playback' : 'Play MIDI'}
+              disabled={!isConnected && !activeMobileSong}
               onClick={handlePlayStop}
-              className={`flex h-[76px] w-[76px] shrink-0 flex-col items-center justify-center gap-0.5 rounded-full font-semibold transition-transform active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 ${
+              className={`flex h-[76px] w-[76px] shrink-0 flex-col items-center justify-center gap-0.5 rounded-full font-semibold transition-transform active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-45 ${
                 isPlayingOrPaused
                   ? 'border-2 border-red-400/70 bg-red-500/20 text-red-200 hover:bg-red-500/30 focus-visible:outline-red-400'
                   : 'bg-amber-500 text-[#0E1013] hover:bg-amber-400 focus-visible:outline-amber-400'
@@ -671,7 +826,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
               aria-label="Next song"
               disabled={songs.length === 0}
               onClick={() => handleStepSong(1)}
-              className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-white/[0.1] bg-[#1D2128] text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#262B34] disabled:opacity-40"
+              className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full border border-white/[0.12] bg-[#1D2128]/90 text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#262B34] disabled:opacity-40"
             >
               <SkipForward className="h-4 w-4 fill-current" aria-hidden="true" />
             </button>
@@ -684,7 +839,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
               onPointerUp={stopBpmRepeat}
               onPointerLeave={stopBpmRepeat}
               onPointerCancel={stopBpmRepeat}
-              className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-full border border-white/[0.1] bg-[#0E1013] text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#1D2128]"
+              className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-full border border-white/[0.12] bg-[#0E1013]/90 text-[#E5E7EB] transition-transform active:scale-95 hover:bg-[#1D2128]"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
               <span className="font-mono text-[10px] text-[#9CA3AF]">BPM</span>

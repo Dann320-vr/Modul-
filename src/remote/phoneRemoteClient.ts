@@ -1,3 +1,4 @@
+import { normalizeRemoteHost } from './remoteNavigation';
 import type { RemoteCommand, RemoteStatePayload } from './remoteProtocol';
 
 export type PhoneConnectionState =
@@ -15,6 +16,7 @@ export interface PhoneConnectionSnapshot {
 
 const STORAGE_HOST_KEY = 'cabdeck:phone-remote:host:v1';
 const STORAGE_PIN_KEY = 'cabdeck:phone-remote:pin:v1';
+const CONNECT_TIMEOUT_MS = 5500;
 
 export function getDefaultRemoteHost(): string {
   if (typeof window === 'undefined') return '';
@@ -72,6 +74,7 @@ export function clearSavedRemotePin() {
 export class PhoneRemoteClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
+  private connectTimer: number | null = null;
   private intentionalClose = false;
   private host = '';
   private pin = '';
@@ -100,10 +103,21 @@ export class PhoneRemoteClient {
     }
   }
 
-  connect(hostInput: string, pinInput: string) {
-    const cleanHost = hostInput.trim().replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/\/.*$/, '');
+  private clearTimers() {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+  }
+
+  connect(hostInput: string, pinInput: string): string {
+    const cleanHost = normalizeRemoteHost(hostInput);
     const cleanPin = pinInput.trim();
-    if (!cleanHost || !cleanPin) return;
+    if (!cleanHost || !cleanPin) return cleanHost;
 
     this.disconnect(false);
     this.intentionalClose = false;
@@ -119,19 +133,45 @@ export class PhoneRemoteClient {
     };
     this.emitConn();
     this.openSocket();
+    return cleanHost;
   }
 
   private openSocket() {
     if (!this.host || !this.pin) return;
+
     const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
-    const wsProto = isHttps ? 'wss:' : 'ws:';
-    const url = `${wsProto}//${this.host}/ws/remote`;
+    if (isHttps) {
+      this.intentionalClose = true;
+      this.conn = {
+        state: 'disconnected',
+        error: `HTTPS preview pages cannot connect to local PC Wi-Fi (ws://${this.host}). Open the CabDeck Remote APK, or open http://${this.host} on your phone's browser.`,
+        host: this.host,
+        pin: this.pin,
+      };
+      this.emitConn();
+      return;
+    }
+
+    const url = `ws://${this.host}/ws/remote`;
+    let opened = false;
+    let welcomed = false;
 
     try {
       const ws = new WebSocket(url);
       this.ws = ws;
 
+      this.connectTimer = window.setTimeout(() => {
+        if (this.ws === ws && !welcomed) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore close failure
+          }
+        }
+      }, CONNECT_TIMEOUT_MS);
+
       ws.onopen = () => {
+        opened = true;
         ws.send(JSON.stringify({ type: 'auth', pin: this.pin }));
       };
 
@@ -145,6 +185,11 @@ export class PhoneRemoteClient {
           };
 
           if (msg.type === 'welcome') {
+            welcomed = true;
+            if (this.connectTimer !== null) {
+              window.clearTimeout(this.connectTimer);
+              this.connectTimer = null;
+            }
             this.conn = {
               state: 'connected',
               error: null,
@@ -169,6 +214,10 @@ export class PhoneRemoteClient {
 
           if (msg.type === 'error') {
             this.intentionalClose = true;
+            if (this.connectTimer !== null) {
+              window.clearTimeout(this.connectTimer);
+              this.connectTimer = null;
+            }
             clearSavedRemotePin();
             this.conn = {
               state: 'auth_error',
@@ -188,26 +237,32 @@ export class PhoneRemoteClient {
         if (this.ws === ws) {
           this.ws = null;
         }
+        if (this.connectTimer !== null) {
+          window.clearTimeout(this.connectTimer);
+          this.connectTimer = null;
+        }
         if (this.intentionalClose || this.conn.state === 'auth_error') {
           return;
         }
         this.conn = {
           ...this.conn,
           state: 'disconnected',
-          error: 'Connection lost. Reconnecting...',
+          error: opened
+            ? `Disconnected from ${this.host}. Reconnecting...`
+            : `Could not reach ${this.host}. Make sure CabDeck PC is open, phone & PC are on the same Wi-Fi, and Windows Firewall allows port 3840.`,
         };
         this.emitConn();
         this.scheduleReconnect();
       };
 
       ws.onerror = () => {
-        // onclose handles reconnect
+        // onclose handles error state & reconnect
       };
     } catch {
       this.conn = {
         ...this.conn,
         state: 'disconnected',
-        error: 'Could not reach PC host.',
+        error: `Could not reach ${this.host}. Check the PC IP address and port (default :3840).`,
       };
       this.emitConn();
       this.scheduleReconnect();
@@ -223,15 +278,12 @@ export class PhoneRemoteClient {
         this.emitConn();
         this.openSocket();
       }
-    }, 2200);
+    }, 2400);
   }
 
   disconnect(clearState = true) {
     this.intentionalClose = true;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearTimers();
     if (this.ws) {
       try {
         this.ws.close();

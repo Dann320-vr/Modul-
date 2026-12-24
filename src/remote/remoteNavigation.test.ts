@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import {
   formatTimeMmSs,
   getAdjacentSongId,
+  getDefaultKeyboardSliderIndex,
+  getKeyboardStartNoteBySlider,
   isBlackKey,
+  KEYBOARD_SLIDER_START_NOTES,
   midiNoteToName,
+  normalizeRemoteHost,
   parseRemoteLaunchParams,
   stepBpm,
 } from './remoteNavigation';
@@ -60,4 +64,23 @@ test('parseRemoteLaunchParams detects /remote path, ?remote=1, and valid PIN que
     isRemoteMode: true,
     initialPin: '',
   });
+});
+
+test('normalizeRemoteHost appends default port 3840 and strips URL prefixes/paths', () => {
+  assert.equal(normalizeRemoteHost('192.168.1.105'), '192.168.1.105:3840');
+  assert.equal(normalizeRemoteHost('http://192.168.1.105:3840/remote?pin=123456'), '192.168.1.105:3840');
+  assert.equal(normalizeRemoteHost('ws://192.168.1.105:3840/ws/remote'), '192.168.1.105:3840');
+  assert.equal(normalizeRemoteHost('10.0.0.2:4000'), '10.0.0.2:4000');
+  assert.equal(normalizeRemoteHost('   '), '');
+});
+
+test('keyboard slider helpers resolve white-key starting notes cleanly', () => {
+  const defaultIdx = getDefaultKeyboardSliderIndex(48);
+  assert.equal(getKeyboardStartNoteBySlider(defaultIdx), 48);
+  assert.equal(getKeyboardStartNoteBySlider(-5), KEYBOARD_SLIDER_START_NOTES[0]);
+  assert.equal(
+    getKeyboardStartNoteBySlider(999),
+    KEYBOARD_SLIDER_START_NOTES[KEYBOARD_SLIDER_START_NOTES.length - 1]
+  );
+  assert.equal(isBlackKey(getKeyboardStartNoteBySlider(defaultIdx + 1)), false);
 });
