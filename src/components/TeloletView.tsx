@@ -1079,6 +1079,39 @@ export function TeloletView({
     };
   }, [releaseAllHeldKeys]);
 
+  const playableNotes = useMemo<number[]>(() => {
+    const notes: number[] = [];
+    const activeS1Base = slicer1SlotActive ? slicer1BaseNote : baseNote;
+    const s1End = Math.min(
+      PIANO_MAX_NOTE,
+      activeS1Base + (slicer1SlotActive ? slicerSettings.slices.length : TELOLET_KEY_COUNT) - 1
+    );
+    const s2End = Math.min(
+      PIANO_MAX_NOTE,
+      slicer2BaseNote + Math.max(1, slicer2Settings.slices.length) - 1
+    );
+    for (let note = 0; note <= PIANO_MAX_NOTE; note++) {
+      const hasCustom = Boolean(perNoteSamples[note]);
+      const inSlicer1 = slicer1SlotActive
+        ? note >= slicer1BaseNote && note <= s1End
+        : !slicer2SlotActive && note >= baseNote && note <= s1End;
+      const inSlicer2 = slicer2SlotActive && note >= slicer2BaseNote && note <= s2End;
+      if (inSlicer1 || inSlicer2 || hasCustom) {
+        notes.push(note);
+      }
+    }
+    return notes;
+  }, [
+    slicer1SlotActive,
+    slicer1BaseNote,
+    slicerSettings.slices.length,
+    slicer2SlotActive,
+    slicer2BaseNote,
+    slicer2Settings.slices.length,
+    baseNote,
+    perNoteSamples,
+  ]);
+
   const remoteStatePayload = useMemo<RemoteStatePayload>(
     () => ({
       selectedSongId: selectedSong?.id ?? null,
@@ -1098,6 +1131,7 @@ export function TeloletView({
       volume,
       muted,
       activeNotes: snapshot.activeNotes,
+      playableNotes,
       sliceCount: activeKeyCount,
       hasSlicerSample: slicerSampleData.samples !== null || slicer2SampleData.samples !== null,
       songs: allSongs.map((s) => ({
@@ -1126,6 +1160,7 @@ export function TeloletView({
       snapshot.positionSec,
       snapshot.durationSec,
       snapshot.activeNotes,
+      playableNotes,
       effectiveBpm,
       speed,
       transpose,

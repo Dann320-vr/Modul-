@@ -28,6 +28,7 @@ export interface RemoteStatePayload {
   volume: number;
   muted: boolean;
   activeNotes: number[];
+  playableNotes?: number[];
   sliceCount: number;
   hasSlicerSample: boolean;
   songs: RemoteSongSummary[];

@@ -137,4 +137,96 @@ export function getKeyboardStartNoteBySlider(sliderIndex: number): number {
   return KEYBOARD_SLIDER_START_NOTES[clamped];
 }
 
+export interface ActiveOnlyPianoLayout {
+  notes: number[];
+  whiteKeys: number[];
+  blackKeys: Array<{ note: number; afterWhiteIndex: number }>;
+  minNote: number | null;
+  maxNote: number | null;
+}
+
+/**
+ * Resolves the exact sorted, deduplicated list of active MIDI notes to display in
+ * keyboard mode, excluding all inactive keys.
+ */
+export function resolvePlayableKeyboardNotes(
+  isConnected: boolean,
+  remoteState?: {
+    playableNotes?: ReadonlyArray<number>;
+    baseNote?: number;
+    sliceCount?: number;
+  } | null,
+  fallbackBaseNote = 48,
+  fallbackCount = 48
+): number[] {
+  if (isConnected && remoteState) {
+    if (Array.isArray(remoteState.playableNotes)) {
+      const unique = new Set<number>();
+      for (const raw of remoteState.playableNotes) {
+        if (typeof raw === 'number' && Number.isFinite(raw)) {
+          const clamped = Math.max(PIANO_MIN_NOTE, Math.min(PIANO_MAX_NOTE, Math.round(raw)));
+          unique.add(clamped);
+        }
+      }
+      return Array.from(unique).sort((a, b) => a - b);
+    }
+
+    const start = Math.max(
+      PIANO_MIN_NOTE,
+      Math.min(PIANO_MAX_NOTE, Math.round(remoteState.baseNote ?? fallbackBaseNote))
+    );
+    const count = Math.max(1, Math.round(remoteState.sliceCount ?? fallbackCount));
+    const end = Math.min(PIANO_MAX_NOTE, start + count - 1);
+    const notes: number[] = [];
+    for (let n = start; n <= end; n++) {
+      notes.push(n);
+    }
+    return notes;
+  }
+
+  const start = Math.max(PIANO_MIN_NOTE, Math.min(PIANO_MAX_NOTE, Math.round(fallbackBaseNote)));
+  const end = Math.min(PIANO_MAX_NOTE, start + Math.max(1, Math.round(fallbackCount)) - 1);
+  const notes: number[] = [];
+  for (let n = start; n <= end; n++) {
+    notes.push(n);
+  }
+  return notes;
+}
+
+/**
+ * Converts a list of active MIDI notes into white keys + positioned black keys,
+ * adding zero inactive keys.
+ */
+export function buildActiveOnlyPianoLayout(
+  activeNotes: ReadonlyArray<number>
+): ActiveOnlyPianoLayout {
+  const unique = Array.from(
+    new Set(
+      activeNotes
+        .filter((n) => typeof n === 'number' && Number.isFinite(n))
+        .map((n) => Math.max(PIANO_MIN_NOTE, Math.min(PIANO_MAX_NOTE, Math.round(n))))
+    )
+  ).sort((a, b) => a - b);
+
+  const whiteKeys: number[] = [];
+  const blackKeys: Array<{ note: number; afterWhiteIndex: number }> = [];
+
+  for (const n of unique) {
+    if (isBlackKey(n)) {
+      blackKeys.push({ note: n, afterWhiteIndex: whiteKeys.length - 1 });
+    } else {
+      whiteKeys.push(n);
+    }
+  }
+
+  return {
+    notes: unique,
+    whiteKeys,
+    blackKeys,
+    minNote: unique.length > 0 ? unique[0] : null,
+    maxNote: unique.length > 0 ? unique[unique.length - 1] : null,
+  };
+}
+
+
 

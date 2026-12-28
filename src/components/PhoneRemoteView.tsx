@@ -12,6 +12,7 @@ import {
   SkipForward,
   Square,
   Upload,
+  X,
 } from 'lucide-react';
 import { ANDROID_KOTLIN_REMOTE_TEMPLATE } from '../remote/androidKotlinTemplate';
 import { parseUploadedMidiBytes, type ParsedMobileMidi } from '../remote/midiFileParser';
@@ -22,13 +23,11 @@ import {
   type PhoneConnectionSnapshot,
 } from '../remote/phoneRemoteClient';
 import {
+  buildActiveOnlyPianoLayout,
   formatTimeMmSs,
   getAdjacentSongId,
-  getDefaultKeyboardSliderIndex,
-  getKeyboardStartNoteBySlider,
-  isBlackKey,
-  KEYBOARD_SLIDER_START_NOTES,
   midiNoteToName,
+  resolvePlayableKeyboardNotes,
   stepBpm,
 } from '../remote/remoteNavigation';
 import type { RemoteSongSummary, RemoteStatePayload } from '../remote/remoteProtocol';
@@ -36,8 +35,6 @@ import type { RemoteSongSummary, RemoteStatePayload } from '../remote/remoteProt
 interface PhoneRemoteViewProps {
   initialPin?: string;
 }
-
-const KEYBOARD_SPAN = 15; // 15-key chromatic view (C to D+1) for mobile thumb play
 
 export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
   const clientRef = useRef<PhoneRemoteClient | null>(null);
@@ -67,8 +64,9 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
   const [showKeyboard, setShowKeyboard] = useState(false);
-  const [keyboardSliderIdx, setKeyboardSliderIdx] = useState<number>(() =>
-    getDefaultKeyboardSliderIndex(48)
+  const [keyboardFitMode, setKeyboardFitMode] = useState<'fit' | 'wide'>('fit');
+  const [isPortraitViewport, setIsPortraitViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < window.innerHeight : false
   );
   const [showPairingForm, setShowPairingForm] = useState(false);
   const [copiedKotlin, setCopiedKotlin] = useState(false);
@@ -207,26 +205,58 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
     [isConnected, remoteState?.activeNotes, localActiveNotes]
   );
 
-  const keyboardStartNote = useMemo(
-    () => getKeyboardStartNoteBySlider(keyboardSliderIdx),
-    [keyboardSliderIdx]
+  const playableKeyboardNotes = useMemo(
+    () => resolvePlayableKeyboardNotes(isConnected, remoteState, 48, 48),
+    [isConnected, remoteState]
   );
 
-  const keyboardLayout = useMemo(() => {
-    const whiteKeys: number[] = [];
-    const blackKeys: Array<{ note: number; afterWhiteIndex: number }> = [];
-    for (let i = 0; i < KEYBOARD_SPAN; i++) {
-      const n = keyboardStartNote + i;
-      if (isBlackKey(n)) {
-        if (whiteKeys.length > 0) {
-          blackKeys.push({ note: n, afterWhiteIndex: whiteKeys.length - 1 });
-        }
-      } else {
-        whiteKeys.push(n);
-      }
+  const keyboardLayout = useMemo(
+    () => buildActiveOnlyPianoLayout(playableKeyboardNotes),
+    [playableKeyboardNotes]
+  );
+
+  // Track viewport orientation & lock screen to landscape while keyboard mode is open
+  useEffect(() => {
+    const syncOrientation = () => {
+      setIsPortraitViewport(window.innerWidth < window.innerHeight);
+    };
+    syncOrientation();
+    window.addEventListener('resize', syncOrientation);
+    window.addEventListener('orientationchange', syncOrientation);
+    return () => {
+      window.removeEventListener('resize', syncOrientation);
+      window.removeEventListener('orientationchange', syncOrientation);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showKeyboard) return;
+    const orientationApi = screen?.orientation as
+      | (ScreenOrientation & { lock?: (mode: string) => Promise<void>; unlock?: () => void })
+      | undefined;
+    try {
+      orientationApi?.lock?.('landscape')?.catch?.(() => {});
+    } catch {
+      // Orientation lock not allowed in desktop preview; CSS rotation fallback handles portrait viewports
     }
-    return { whiteKeys, blackKeys };
-  }, [keyboardStartNote]);
+
+    const handleKeyDownEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowKeyboard(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDownEscape);
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDownEscape);
+      releaseAllRemoteKeys();
+      try {
+        orientationApi?.unlock?.();
+      } catch {
+        // Ignore unlock errors
+      }
+    };
+  }, [showKeyboard, releaseAllRemoteKeys]);
 
   const handleSelectSong = (songId: string) => {
     if (isConnected) {
@@ -387,7 +417,7 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
         : 'Stopped';
 
   return (
-    <div className="relative flex min-h-[100dvh] flex-col items-center justify-center overflow-hidden bg-[#0E1013] text-[#F4F5F7] sm:p-6">
+    <div className="relative flex min-h-[100dvh] flex-col items-center justify-start overflow-y-auto overflow-x-hidden bg-[#0E1013] text-[#F4F5F7] sm:justify-center sm:p-6">
       {/* Blurred Fullscreen Workshop Background Photo */}
       <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden="true">
         <img
@@ -398,8 +428,8 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
         <div className="absolute inset-0 bg-[#0E1013]/72" />
       </div>
 
-      {/* Phone Frame Container on desktop; full-bleed on mobile */}
-      <div className="relative z-10 flex min-h-[100dvh] w-full flex-col bg-[#0E1013]/45 backdrop-blur-[2px] sm:min-h-[760px] sm:max-w-[430px] sm:overflow-hidden sm:rounded-[28px] sm:border sm:border-white/[0.12] sm:shadow-2xl">
+      {/* Phone Frame Container on desktop; full scrollable deck on mobile */}
+      <div className="relative z-10 flex min-h-[100dvh] w-full flex-col bg-[#0E1013]/45 backdrop-blur-[2px] sm:max-h-[92dvh] sm:min-h-[740px] sm:max-w-[430px] sm:overflow-y-auto sm:rounded-[28px] sm:border sm:border-white/[0.12] sm:shadow-2xl">
         {/* Compact Header Bar */}
         <header className="border-b border-white/[0.08] bg-[#16191E]/85 px-4 py-2.5 backdrop-blur-md">
           <div className="flex items-center justify-between gap-2">
@@ -560,10 +590,10 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
             </div>
           </section>
 
-          {/* 2. Middle Box: Song List and Upload MIDI from Mobile */}
+          {/* 2. Middle Box: Scrollable Default-Size Song List & Upload MIDI from Mobile */}
           <section
             aria-label="Song list"
-            className="flex min-h-[210px] flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#16191E]/85 backdrop-blur-md"
+            className="flex h-[240px] shrink-0 flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#16191E]/85 backdrop-blur-md"
           >
             <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-4 py-2.5">
               <div className="flex items-center gap-2">
@@ -666,103 +696,21 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
             </div>
           </section>
 
-          {/* 3. Centered Keyboard Button & Expandable Slider Keyboard */}
-          <div className="space-y-2.5">
-            <div className="flex justify-center">
-              <button
-                type="button"
-                aria-expanded={showKeyboard}
-                onClick={() => setShowKeyboard((v) => !v)}
-                className={`inline-flex h-11 min-w-[136px] items-center justify-center gap-2 rounded-xl border px-4 text-xs font-semibold backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-amber-500 ${
-                  showKeyboard
-                    ? 'border-amber-500/50 bg-amber-500/20 text-amber-300'
-                    : 'border-white/[0.12] bg-[#16191E]/85 text-[#E5E7EB] hover:bg-[#1D2128]'
-                }`}
-              >
-                <Keyboard className="h-4 w-4" aria-hidden="true" />
-                <span>Keyboard</span>
-              </button>
-            </div>
-
-            {showKeyboard && (
-              <section
-                aria-label="Remote wireless keyboard"
-                className="space-y-2.5 rounded-2xl border border-white/[0.1] bg-[#16191E]/88 p-3 backdrop-blur-md"
-              >
-                <div className="flex items-center gap-3 px-1">
-                  <span className="shrink-0 font-mono text-xs font-medium text-amber-400 tabular-nums">
-                    {midiNoteToName(keyboardStartNote)} –{' '}
-                    {midiNoteToName(keyboardStartNote + KEYBOARD_SPAN - 1)}
-                  </span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={KEYBOARD_SLIDER_START_NOTES.length - 1}
-                    step={1}
-                    value={keyboardSliderIdx}
-                    aria-label="Slide keyboard octave range"
-                    onChange={(e) => setKeyboardSliderIdx(Number(e.target.value))}
-                    className="h-2 w-full cursor-pointer accent-amber-500"
-                  />
-                </div>
-
-                <div className="relative h-28 select-none rounded-xl border border-white/[0.1] bg-[#0E1013]/90 p-1">
-                  <div className="relative flex h-full w-full gap-[2px]">
-                    {keyboardLayout.whiteKeys.map((note) => {
-                      const isActive = activeNotesSet.has(note);
-                      return (
-                        <button
-                          key={note}
-                          type="button"
-                          aria-label={`Play ${midiNoteToName(note)}`}
-                          onPointerDown={() => handleKeyDown(note)}
-                          onPointerUp={() => handleKeyUp(note)}
-                          onPointerLeave={() => handleKeyUp(note)}
-                          onPointerCancel={() => handleKeyUp(note)}
-                          className={`flex flex-1 items-end justify-center rounded-b-md pb-1.5 font-mono text-[10px] transition-colors ${
-                            isActive
-                              ? 'bg-amber-400 font-bold text-[#0E1013]'
-                              : 'bg-[#E5E7EB] text-[#4B5563] active:bg-amber-300'
-                          }`}
-                        >
-                          {midiNoteToName(note)}
-                        </button>
-                      );
-                    })}
-
-                    {keyboardLayout.blackKeys.map(({ note, afterWhiteIndex }) => {
-                      const isActive = activeNotesSet.has(note);
-                      const whiteW = 100 / Math.max(1, keyboardLayout.whiteKeys.length);
-                      const leftPct = (afterWhiteIndex + 1) * whiteW - whiteW * 0.34;
-                      const widthPct = whiteW * 0.68;
-                      return (
-                        <button
-                          key={note}
-                          type="button"
-                          aria-label={`Play ${midiNoteToName(note)}`}
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            handleKeyDown(note);
-                          }}
-                          onPointerUp={(e) => {
-                            e.stopPropagation();
-                            handleKeyUp(note);
-                          }}
-                          onPointerLeave={() => handleKeyUp(note)}
-                          onPointerCancel={() => handleKeyUp(note)}
-                          style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                          className={`absolute top-0 z-10 h-[58%] rounded-b-md border transition-colors ${
-                            isActive
-                              ? 'border-amber-300 bg-amber-500'
-                              : 'border-black bg-[#111317] active:bg-amber-500'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-                </div>
-              </section>
-            )}
+          {/* 3. Centered Landscape Keyboard Launch Button */}
+          <div className="flex justify-center">
+            <button
+              type="button"
+              aria-expanded={showKeyboard}
+              onClick={() => setShowKeyboard(true)}
+              className={`inline-flex h-11 min-w-[160px] items-center justify-center gap-2 rounded-xl border px-4 text-xs font-semibold backdrop-blur-md transition-colors focus-visible:outline-2 focus-visible:outline-amber-500 ${
+                showKeyboard
+                  ? 'border-amber-500/50 bg-amber-500/20 text-amber-300'
+                  : 'border-white/[0.12] bg-[#16191E]/85 text-[#E5E7EB] hover:bg-[#1D2128]'
+              }`}
+            >
+              <Keyboard className="h-4 w-4" aria-hidden="true" />
+              <span>Keyboard</span>
+            </button>
           </div>
 
           {/* 4. Bottom 5 Circular Controls: 2- (BPM-), 1- (Prev), Play/Stop, 1+ (Next), 2+ (BPM+) */}
@@ -847,6 +795,239 @@ export function PhoneRemoteView({ initialPin = '' }: PhoneRemoteViewProps) {
           </section>
         </main>
       </div>
+
+      {/* Fullscreen Landscape Active-Only Piano Keyboard Overlay */}
+      {showKeyboard && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Landscape piano keyboard"
+          data-testid="landscape-keyboard-modal"
+          data-orientation={isPortraitViewport ? 'rotated-landscape' : 'native-landscape'}
+          style={
+            isPortraitViewport
+              ? {
+                  width: '100dvh',
+                  height: '100dvw',
+                  transform: 'translate(-50%, -50%) rotate(90deg)',
+                }
+              : undefined
+          }
+          className={`fixed z-50 flex flex-col bg-[#0B0D10]/95 backdrop-blur-md ${
+            isPortraitViewport ? 'top-1/2 left-1/2' : 'inset-0'
+          }`}
+        >
+          {/* Compact Landscape Header Bar */}
+          <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#16191E]/90 px-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowKeyboard(false)}
+                aria-label="Close landscape keyboard"
+                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-white/[0.12] bg-[#0E1013] px-2.5 text-xs font-semibold text-[#F4F5F7] hover:bg-[#232933]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Exit</span>
+              </button>
+
+              <span className="truncate text-xs font-semibold text-[#F4F5F7]">
+                {currentSongName}
+              </span>
+              <span className="hidden font-mono text-[11px] text-amber-400 sm:inline tabular-nums">
+                {currentBpm} BPM
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              <span
+                data-testid="landscape-active-keys-info"
+                className="font-mono text-[11px] text-amber-300 tabular-nums"
+              >
+                {keyboardLayout.notes.length > 0 &&
+                keyboardLayout.minNote !== null &&
+                keyboardLayout.maxNote !== null
+                  ? `${keyboardLayout.notes.length} Active Keys · ${midiNoteToName(keyboardLayout.minNote)}–${midiNoteToName(keyboardLayout.maxNote)}`
+                  : '0 Active Keys'}
+              </span>
+
+              {keyboardLayout.whiteKeys.length > 10 && (
+                <div
+                  role="group"
+                  aria-label="Keyboard width mode"
+                  className="inline-flex rounded-lg border border-white/[0.1] bg-[#0E1013] p-0.5 text-[11px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setKeyboardFitMode('fit')}
+                    aria-pressed={keyboardFitMode === 'fit'}
+                    className={`h-6 rounded-md px-2 font-medium ${
+                      keyboardFitMode === 'fit'
+                        ? 'bg-amber-500 font-semibold text-[#0E1013]'
+                        : 'text-[#9CA3AF] hover:text-[#F4F5F7]'
+                    }`}
+                  >
+                    Fit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setKeyboardFitMode('wide')}
+                    aria-pressed={keyboardFitMode === 'wide'}
+                    className={`h-6 rounded-md px-2 font-medium ${
+                      keyboardFitMode === 'wide'
+                        ? 'bg-amber-500 font-semibold text-[#0E1013]'
+                        : 'text-[#9CA3AF] hover:text-[#F4F5F7]'
+                    }`}
+                  >
+                    Wide
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                aria-label={isPlayingOrPaused ? 'Stop playback' : 'Play MIDI'}
+                disabled={!isConnected && !activeMobileSong}
+                onClick={handlePlayStop}
+                className={`inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold disabled:opacity-40 ${
+                  isPlayingOrPaused
+                    ? 'border border-red-400/60 bg-red-500/20 text-red-200'
+                    : 'bg-amber-500 text-[#0E1013] hover:bg-amber-400'
+                }`}
+              >
+                {isPlayingOrPaused ? (
+                  <>
+                    <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                    <span>Stop</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3 w-3 fill-current" aria-hidden="true" />
+                    <span>Play</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Active-Only Full Landscape Piano Keys (no inactive keys added) */}
+          <div className="flex-1 overflow-x-auto overflow-y-hidden p-2 sm:p-3">
+            {keyboardLayout.notes.length === 0 ? (
+              <div className="flex h-full items-center justify-center rounded-xl border border-white/[0.08] bg-[#16191E]/80 text-center">
+                <p className="text-xs text-[#9CA3AF]">
+                  No active keys available on CabDeck PC right now.
+                </p>
+              </div>
+            ) : keyboardLayout.whiteKeys.length === 0 ? (
+              <div className="relative flex h-full w-full gap-1 select-none touch-none rounded-xl border border-white/[0.1] bg-[#0E1013] p-1.5">
+                {keyboardLayout.blackKeys.map(({ note }) => {
+                  const isActive = activeNotesSet.has(note);
+                  const noteName = midiNoteToName(note);
+                  return (
+                    <button
+                      key={note}
+                      type="button"
+                      data-active-key-note={note}
+                      aria-label={`Play ${noteName}`}
+                      onPointerDown={() => handleKeyDown(note)}
+                      onPointerUp={() => handleKeyUp(note)}
+                      onPointerLeave={() => handleKeyUp(note)}
+                      onPointerCancel={() => handleKeyUp(note)}
+                      className={`flex flex-1 items-end justify-center rounded-b-lg border pb-3 font-mono text-xs transition-colors ${
+                        isActive
+                          ? 'border-amber-300 bg-amber-500 font-bold text-[#0E1013]'
+                          : 'border-white/15 bg-[#16191E] text-[#E5E7EB] active:bg-amber-500'
+                      }`}
+                    >
+                      {noteName}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div
+                style={{
+                  minWidth: `${Math.max(
+                    100,
+                    keyboardLayout.whiteKeys.length * (keyboardFitMode === 'wide' ? 46 : 22)
+                  )}px`,
+                }}
+                className="relative h-full w-full select-none touch-none rounded-xl border border-white/[0.1] bg-[#0E1013] p-1.5"
+              >
+                <div className="relative flex h-full w-full gap-[2px]">
+                  {keyboardLayout.whiteKeys.map((note, idx) => {
+                    const isActive = activeNotesSet.has(note);
+                    const noteName = midiNoteToName(note);
+                    const showLabel =
+                      note % 12 === 0 ||
+                      idx === 0 ||
+                      idx === keyboardLayout.whiteKeys.length - 1 ||
+                      keyboardLayout.whiteKeys.length <= 18;
+                    return (
+                      <button
+                        key={note}
+                        type="button"
+                        data-active-key-note={note}
+                        aria-label={`Play ${noteName}`}
+                        onPointerDown={() => handleKeyDown(note)}
+                        onPointerUp={() => handleKeyUp(note)}
+                        onPointerLeave={() => handleKeyUp(note)}
+                        onPointerCancel={() => handleKeyUp(note)}
+                        className={`flex flex-1 items-end justify-center rounded-b-md pb-2 font-mono text-[10px] leading-none transition-colors ${
+                          keyboardFitMode === 'fit' ? 'min-w-[18px]' : 'min-w-[42px]'
+                        } ${
+                          isActive
+                            ? 'bg-amber-400 font-bold text-[#0E1013]'
+                            : 'bg-[#E5E7EB] text-[#4B5563] active:bg-amber-300'
+                        }`}
+                      >
+                        {showLabel ? noteName : ''}
+                      </button>
+                    );
+                  })}
+
+                  {keyboardLayout.blackKeys.map(({ note, afterWhiteIndex }) => {
+                    const isActive = activeNotesSet.has(note);
+                    const noteName = midiNoteToName(note);
+                    const whiteW = 100 / Math.max(1, keyboardLayout.whiteKeys.length);
+                    const leftPct =
+                      afterWhiteIndex < 0
+                        ? 0
+                        : (afterWhiteIndex + 1) * whiteW - whiteW * 0.34;
+                    const widthPct = whiteW * 0.68;
+                    return (
+                      <button
+                        key={note}
+                        type="button"
+                        data-active-key-note={note}
+                        aria-label={`Play ${noteName}`}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          handleKeyDown(note);
+                        }}
+                        onPointerUp={(e) => {
+                          e.stopPropagation();
+                          handleKeyUp(note);
+                        }}
+                        onPointerLeave={() => handleKeyUp(note)}
+                        onPointerCancel={() => handleKeyUp(note)}
+                        style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                        title={noteName}
+                        className={`absolute top-0 z-10 flex h-[58%] items-end justify-center rounded-b-md border pb-1 font-mono text-[8px] transition-colors ${
+                          isActive
+                            ? 'border-amber-300 bg-amber-500 font-bold text-[#0E1013]'
+                            : 'border-black bg-[#111317] text-[#9CA3AF] active:bg-amber-500'
+                        }`}
+                      >
+                        {keyboardLayout.whiteKeys.length <= 18 ? noteName : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

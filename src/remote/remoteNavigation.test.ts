@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildActiveOnlyPianoLayout,
   formatTimeMmSs,
   getAdjacentSongId,
   getDefaultKeyboardSliderIndex,
@@ -10,6 +11,7 @@ import {
   midiNoteToName,
   normalizeRemoteHost,
   parseRemoteLaunchParams,
+  resolvePlayableKeyboardNotes,
   stepBpm,
 } from './remoteNavigation';
 
@@ -84,3 +86,36 @@ test('keyboard slider helpers resolve white-key starting notes cleanly', () => {
   );
   assert.equal(isBlackKey(getKeyboardStartNoteBySlider(defaultIdx + 1)), false);
 });
+
+test('resolvePlayableKeyboardNotes and buildActiveOnlyPianoLayout include only active keys', () => {
+  // Connected to PC with split active keys (12 keys C3..B3 + 4 keys C5..D#5)
+  const splitActive = [
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+    72, 73, 74, 75,
+  ];
+  const resolved = resolvePlayableKeyboardNotes(true, { playableNotes: splitActive });
+  assert.deepEqual(resolved, splitActive);
+
+  const layout = buildActiveOnlyPianoLayout(resolved);
+  assert.equal(layout.notes.length, 16);
+  // C3..B3 has 7 white + 5 black; C5..D#5 has 2 white (C5,D5) + 2 black (C#5,D#5)
+  assert.equal(layout.whiteKeys.length, 9);
+  assert.equal(layout.blackKeys.length, 7);
+  assert.equal(layout.minNote, 48);
+  assert.equal(layout.maxNote, 75);
+
+  // Explicit empty active list from PC yields zero keys (no inactive keys added)
+  assert.deepEqual(resolvePlayableKeyboardNotes(true, { playableNotes: [] }), []);
+
+  // Leading black key still preserved cleanly
+  const leadBlack = buildActiveOnlyPianoLayout([49, 50, 52]);
+  assert.deepEqual(leadBlack.whiteKeys, [50, 52]);
+  assert.deepEqual(leadBlack.blackKeys, [{ note: 49, afterWhiteIndex: -1 }]);
+
+  // Offline fallback provides default 48 active keys C3..B6
+  const offline = resolvePlayableKeyboardNotes(false, null);
+  assert.equal(offline.length, 48);
+  assert.equal(offline[0], 48);
+  assert.equal(offline[47], 95);
+});
+
