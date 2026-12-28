@@ -1,0 +1,57 @@
+{
+  "name": "cabdeck-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CabDeck — Windows desktop wrapper for CabDeck MIDI & Slicer studio",
+  "author": "CabDeck",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.cabdeck.studio",
+    "productName": "CabDeck",
+    "directories": {
+      "output": "../release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "wsServer.mjs",
+      "icon.png",
+      "icon.ico",
+      "dist/**/*"
+    ],
+    "win": {
+      "icon": "icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "CabDeck-Portable.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "artifactName": "CabDeck-Setup.exe"
+    }
+  }
+}

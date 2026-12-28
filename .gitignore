@@ -9,3 +9,4 @@ coverage/
 electron/node_modules/
 electron/dist/
 release/
+release-win/
