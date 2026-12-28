@@ -86,6 +86,10 @@ export interface MidiSongConfig {
   speed: number; // Playback tempo multiplier (0.25..4)
   transpose: number; // Key shift in semitones (-12..12)
   loop: boolean;
+  slicer1BaseNoteMode?: SlicerBaseNoteMode; // 'same' | 'custom' (defaults to 'same' -> follows baseNote)
+  slicer1CustomBaseNote?: number; // Custom 1st MIDI note for Slicer 1 (0..108)
+  slicer2BaseNoteMode?: SlicerBaseNoteMode; // 'same' | 'after-slicer1' | 'custom'
+  slicer2CustomBaseNote?: number; // Custom 1st MIDI note for Slicer 2 (0..108)
 }
 
 export interface HornSampleMeta {

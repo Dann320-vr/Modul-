@@ -25,9 +25,12 @@ import {
 import {
   DEFAULT_MIDI_SONG_CONFIG,
   getMidiSongConfig,
+  isConfigDifferentFromDefault,
   loadMidiConfigsFromStorage,
+  loadSelectedMidiIdFromStorage,
   removeMidiSongConfig,
   saveMidiConfigsToStorage,
+  saveSelectedMidiIdToStorage,
   updateMidiSongConfig,
 } from '../midi/midiConfig';
 import { teloletEngine, type TeloletPlaybackSnapshot } from '../audio/teloletEngine';
@@ -289,6 +292,13 @@ export function TeloletView({
   );
   const { baseNote, autoFit48, loop, speed, transpose } = activeConfig;
 
+  const midiConfigsRef = useRef(midiConfigs);
+  midiConfigsRef.current = midiConfigs;
+  const slicerSettingsRef = useRef(slicerSettings);
+  slicerSettingsRef.current = slicerSettings;
+  const slicer2SettingsRef = useRef(slicer2Settings);
+  slicer2SettingsRef.current = slicer2Settings;
+
   const updateActiveSongConfig = useCallback(
     (patch: Partial<MidiSongConfig>) => {
       setMidiConfigs((prev) => {
@@ -325,31 +335,48 @@ export function TeloletView({
   const isCustomSpeed = Math.abs(speed - 1) > 0.005;
   const effectiveDurationSec = selectedSong ? selectedSong.durationSec / Math.max(0.25, speed) : 0;
 
+  const effectiveSlicer1Settings = useMemo<SlicerSettings>(
+    () => ({
+      ...slicerSettings,
+      baseNoteMode: activeConfig.slicer1BaseNoteMode === 'custom' ? 'custom' : 'same',
+      customBaseNote: activeConfig.slicer1CustomBaseNote ?? baseNote,
+    }),
+    [slicerSettings, activeConfig.slicer1BaseNoteMode, activeConfig.slicer1CustomBaseNote, baseNote]
+  );
+  const effectiveSlicer2Settings = useMemo<SlicerSettings>(
+    () => ({
+      ...slicer2Settings,
+      baseNoteMode: activeConfig.slicer2BaseNoteMode ?? 'same',
+      customBaseNote: activeConfig.slicer2CustomBaseNote ?? baseNote,
+    }),
+    [slicer2Settings, activeConfig.slicer2BaseNoteMode, activeConfig.slicer2CustomBaseNote, baseNote]
+  );
+
   const activeNoteSet = useMemo(() => new Set(snapshot.activeNotes), [snapshot.activeNotes]);
   const slicer1BaseNote = useMemo(
     () =>
       resolveSlicerSlotBaseNote(
         baseNote,
         0,
-        slicerSettings.baseNoteMode === 'custom' ? 'custom' : 'same',
-        slicerSettings.customBaseNote ?? baseNote
+        effectiveSlicer1Settings.baseNoteMode === 'custom' ? 'custom' : 'same',
+        effectiveSlicer1Settings.customBaseNote ?? baseNote
       ),
-    [baseNote, slicerSettings.baseNoteMode, slicerSettings.customBaseNote]
+    [baseNote, effectiveSlicer1Settings.baseNoteMode, effectiveSlicer1Settings.customBaseNote]
   );
   const slicer2BaseNote = useMemo(
     () =>
       resolveSlicerSlotBaseNote(
         baseNote,
-        slicerSettings.slices.length,
-        slicer2Settings.baseNoteMode ?? 'same',
-        slicer2Settings.customBaseNote ?? baseNote,
+        effectiveSlicer1Settings.slices.length,
+        effectiveSlicer2Settings.baseNoteMode ?? 'same',
+        effectiveSlicer2Settings.customBaseNote ?? baseNote,
         slicer1BaseNote
       ),
     [
       baseNote,
-      slicerSettings.slices.length,
-      slicer2Settings.baseNoteMode,
-      slicer2Settings.customBaseNote,
+      effectiveSlicer1Settings.slices.length,
+      effectiveSlicer2Settings.baseNoteMode,
+      effectiveSlicer2Settings.customBaseNote,
       slicer1BaseNote,
     ]
   );
@@ -403,11 +430,10 @@ export function TeloletView({
     teloletEngine.setRangeSettings(baseNote, autoFit48);
   }, [baseNote, autoFit48]);
 
-  // Persist initial migration once on mount
+  // Keep per-MIDI configuration map persisted in localStorage
   useEffect(() => {
     saveMidiConfigsToStorage(midiConfigs);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [midiConfigs]);
 
   useEffect(() => {
     teloletEngine.setTranspose(transpose);
@@ -426,7 +452,10 @@ export function TeloletView({
   }, [voiceMode]);
 
   useEffect(() => {
-    teloletEngine.setSlicerSettings(slicerSettings, 0);
+    teloletEngine.setSlicerSettings(effectiveSlicer1Settings, 0);
+  }, [effectiveSlicer1Settings]);
+
+  useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
         window.localStorage.setItem(SLICER_STORAGE_KEY, JSON.stringify(slicerSettings));
@@ -438,7 +467,10 @@ export function TeloletView({
   }, [slicerSettings]);
 
   useEffect(() => {
-    teloletEngine.setSlicerSettings(slicer2Settings, 1);
+    teloletEngine.setSlicerSettings(effectiveSlicer2Settings, 1);
+  }, [effectiveSlicer2Settings]);
+
+  useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
         window.localStorage.setItem(SLICER2_STORAGE_KEY, JSON.stringify(slicer2Settings));
@@ -466,7 +498,32 @@ export function TeloletView({
         .map((r) => r.song)
         .sort((a, b) => a.addedAt - b.addedAt);
       setCustomMidis(songs);
-      setSelectedSongId((prev) => prev ?? songs[0]?.id ?? null);
+      const savedId = loadSelectedMidiIdFromStorage();
+      const restoredSong =
+        (savedId ? songs.find((s) => s.id === savedId) : undefined) ?? songs[0] ?? null;
+      if (restoredSong) {
+        setSelectedSongId((prev) => {
+          const targetId = prev && songs.some((s) => s.id === prev) ? prev : restoredSong.id;
+          const targetSong = songs.find((s) => s.id === targetId) ?? restoredSong;
+          const targetCfg = getMidiSongConfig(midiConfigsRef.current, targetSong.id);
+          saveSelectedMidiIdToStorage(targetSong.id);
+          setSelectedKeyForAssign(targetCfg.baseNote);
+          setSnapshot((snap) => ({
+            ...snap,
+            durationSec: targetSong.durationSec,
+          }));
+          teloletEngine.setRangeSettings(targetCfg.baseNote, targetCfg.autoFit48);
+          teloletEngine.setTranspose(targetCfg.transpose);
+          teloletEngine.setLoop(targetCfg.loop);
+          teloletEngine.setSpeed(targetCfg.speed);
+          const focusNote =
+            targetCfg.slicer1BaseNoteMode === 'custom'
+              ? (targetCfg.slicer1CustomBaseNote ?? targetCfg.baseNote)
+              : targetCfg.baseNote;
+          requestAnimationFrame(() => scrollToNote(focusNote, 'auto'));
+          return targetSong.id;
+        });
+      }
     });
 
     getAllHornSampleRecords().then(async (records) => {
@@ -600,17 +657,82 @@ export function TeloletView({
     teloletEngine.setTranspose(cfg.transpose);
     teloletEngine.setLoop(cfg.loop);
     teloletEngine.setSpeed(cfg.speed);
+    teloletEngine.setSlicerSettings(
+      {
+        ...slicerSettingsRef.current,
+        baseNoteMode: cfg.slicer1BaseNoteMode === 'custom' ? 'custom' : 'same',
+        customBaseNote: cfg.slicer1CustomBaseNote ?? cfg.baseNote,
+      },
+      0
+    );
+    teloletEngine.setSlicerSettings(
+      {
+        ...slicer2SettingsRef.current,
+        baseNoteMode: cfg.slicer2BaseNoteMode ?? 'same',
+        customBaseNote: cfg.slicer2CustomBaseNote ?? cfg.baseNote,
+      },
+      1
+    );
   }, []);
 
   const handleChangeBaseNote = useCallback(
     (nextNote: number) => {
       const clamped = Math.max(PIANO_MIN_NOTE, Math.min(PIANO_MAX_NOTE, nextNote));
-      updateActiveSongConfig({ baseNote: clamped });
+      updateActiveSongConfig({
+        baseNote: clamped,
+        ...(!slicer2SlotActive ? { slicer1BaseNoteMode: 'same' } : {}),
+      });
       setSelectedKeyForAssign(clamped);
       setPickingFirstNoteTarget(null);
       scrollToNote(clamped, 'smooth');
     },
-    [scrollToNote, updateActiveSongConfig]
+    [scrollToNote, slicer2SlotActive, updateActiveSongConfig]
+  );
+
+  const handleChangeSlicer1Settings = useCallback(
+    (next: SlicerSettings) => {
+      const nextMode = next.baseNoteMode === 'custom' ? 'custom' : 'same';
+      const nextCustom = next.customBaseNote ?? baseNote;
+      const curMode = activeConfig.slicer1BaseNoteMode === 'custom' ? 'custom' : 'same';
+      const curCustom = activeConfig.slicer1CustomBaseNote ?? baseNote;
+      if (nextMode !== curMode || (nextMode === 'custom' && nextCustom !== curCustom)) {
+        updateActiveSongConfig({
+          slicer1BaseNoteMode: nextMode,
+          slicer1CustomBaseNote: nextCustom,
+          ...(!slicer2SlotActive && nextMode === 'custom' ? { baseNote: nextCustom } : {}),
+        });
+      }
+      setSlicerSettings(next);
+    },
+    [
+      activeConfig.slicer1BaseNoteMode,
+      activeConfig.slicer1CustomBaseNote,
+      baseNote,
+      slicer2SlotActive,
+      updateActiveSongConfig,
+    ]
+  );
+
+  const handleChangeSlicer2Settings = useCallback(
+    (next: SlicerSettings) => {
+      const nextMode = next.baseNoteMode ?? 'same';
+      const nextCustom = next.customBaseNote ?? baseNote;
+      const curMode = activeConfig.slicer2BaseNoteMode ?? 'same';
+      const curCustom = activeConfig.slicer2CustomBaseNote ?? baseNote;
+      if (nextMode !== curMode || (nextMode === 'custom' && nextCustom !== curCustom)) {
+        updateActiveSongConfig({
+          slicer2BaseNoteMode: nextMode,
+          slicer2CustomBaseNote: nextCustom,
+        });
+      }
+      setSlicer2Settings(next);
+    },
+    [
+      activeConfig.slicer2BaseNoteMode,
+      activeConfig.slicer2CustomBaseNote,
+      baseNote,
+      updateActiveSongConfig,
+    ]
   );
 
   const handlePlayPause = async () => {
@@ -657,13 +779,18 @@ export function TeloletView({
 
   const handleSelectSong = (song: MidiSong) => {
     teloletEngine.stopSong(true);
-    const nextCfg = getMidiSongConfig(midiConfigs, song.id);
+    const nextCfg = getMidiSongConfig(midiConfigsRef.current, song.id);
     applyConfigToEngine(nextCfg);
+    saveSelectedMidiIdToStorage(song.id);
     setEditingBpm(false);
     setPickingFirstNoteTarget(null);
     setSelectedKeyForAssign(nextCfg.baseNote);
     setSelectedSongId(song.id);
-    scrollToNote(nextCfg.baseNote, 'smooth');
+    const focusNote =
+      nextCfg.slicer1BaseNoteMode === 'custom'
+        ? (nextCfg.slicer1CustomBaseNote ?? nextCfg.baseNote)
+        : nextCfg.baseNote;
+    scrollToNote(focusNote, 'smooth');
     setSnapshot({
       isPlaying: false,
       isPaused: false,
@@ -696,14 +823,29 @@ export function TeloletView({
       };
       await saveMidiRecord({ song: newSong, bytes });
       teloletEngine.stopSong(true);
-      const nextCfg = getMidiSongConfig(midiConfigs, newSong.id);
+      const isFirstSong = allSongs.length === 0;
+      const defaultCfg = midiConfigsRef.current[DEFAULT_CONFIG_KEY];
+      let nextCfg = getMidiSongConfig(midiConfigsRef.current, newSong.id);
+      if (isFirstSong && defaultCfg && isConfigDifferentFromDefault(defaultCfg)) {
+        nextCfg = { ...defaultCfg };
+        setMidiConfigs((prev) => {
+          const updated = updateMidiSongConfig(prev, newSong.id, defaultCfg);
+          saveMidiConfigsToStorage(updated);
+          return updated;
+        });
+      }
       applyConfigToEngine(nextCfg);
+      saveSelectedMidiIdToStorage(newSong.id);
       setEditingBpm(false);
       setPickingFirstNoteTarget(null);
       setSelectedKeyForAssign(nextCfg.baseNote);
       setCustomMidis((prev) => [...prev, newSong]);
       setSelectedSongId(newSong.id);
-      scrollToNote(nextCfg.baseNote, 'smooth');
+      const focusNote =
+        nextCfg.slicer1BaseNoteMode === 'custom'
+          ? (nextCfg.slicer1CustomBaseNote ?? nextCfg.baseNote)
+          : nextCfg.baseNote;
+      scrollToNote(focusNote, 'smooth');
       setSnapshot({
         isPlaying: false,
         isPaused: false,
@@ -727,7 +869,7 @@ export function TeloletView({
       await deleteMidiRecord(song.id);
       const remainingCustom = customMidis.filter((s) => s.id !== song.id);
       setCustomMidis(remainingCustom);
-      const nextConfigs = removeMidiSongConfig(midiConfigs, song.id);
+      const nextConfigs = removeMidiSongConfig(midiConfigsRef.current, song.id);
       setMidiConfigs(nextConfigs);
       saveMidiConfigsToStorage(nextConfigs);
       if (selectedSongId === song.id) {
@@ -738,6 +880,7 @@ export function TeloletView({
           fallbackSong?.id ?? DEFAULT_CONFIG_KEY
         );
         applyConfigToEngine(fallbackCfg);
+        saveSelectedMidiIdToStorage(fallbackSong?.id ?? null);
         setEditingBpm(false);
         setPickingFirstNoteTarget(null);
         setSelectedKeyForAssign(fallbackCfg.baseNote);
@@ -1000,26 +1143,26 @@ export function TeloletView({
   const handleKeyDownPress = async (note: number, isPlayable: boolean) => {
     if (pickingFirstNoteTarget) {
       if (pickingFirstNoteTarget === 'slicer1') {
-        setSlicerSettings((prev) => ({
-          ...prev,
-          baseNoteMode: 'custom',
-          customBaseNote: note,
-        }));
+        updateActiveSongConfig({
+          slicer1BaseNoteMode: 'custom',
+          slicer1CustomBaseNote: note,
+          ...(!slicer2SlotActive ? { baseNote: note } : {}),
+        });
+        setSelectedKeyForAssign(note);
         setPickingFirstNoteTarget(null);
         scrollToNote(note, 'smooth');
-        showNotice(`Slicer 1 first note set to ${midiNoteToName(note)}.`);
+        showNotice(`Slicer 1 first note set to ${midiNoteToName(note)}${selectedSong ? ` for "${selectedSong.name}"` : ''}.`);
       } else if (pickingFirstNoteTarget === 'slicer2') {
-        setSlicer2Settings((prev) => ({
-          ...prev,
-          baseNoteMode: 'custom',
-          customBaseNote: note,
-        }));
+        updateActiveSongConfig({
+          slicer2BaseNoteMode: 'custom',
+          slicer2CustomBaseNote: note,
+        });
         setPickingFirstNoteTarget(null);
         scrollToNote(note, 'smooth');
-        showNotice(`Slicer 2 first note set to ${midiNoteToName(note)}.`);
+        showNotice(`Slicer 2 first note set to ${midiNoteToName(note)}${selectedSong ? ` for "${selectedSong.name}"` : ''}.`);
       } else {
         handleChangeBaseNote(note);
-        showNotice(`First piano note set to ${midiNoteToName(note)}.`);
+        showNotice(`First piano note set to ${midiNoteToName(note)}${selectedSong ? ` for "${selectedSong.name}"` : ''}.`);
       }
       return;
     }
@@ -1336,14 +1479,30 @@ export function TeloletView({
             };
             await saveMidiRecord({ song: newSong, bytes: arrayBuffer });
             teloletEngine.stopSong(true);
-            const nextCfg = getMidiSongConfig(midiConfigs, newSong.id);
+            const isFirstSong = allSongs.length === 0;
+            const defaultCfg = midiConfigsRef.current[DEFAULT_CONFIG_KEY];
+            let nextCfg = getMidiSongConfig(midiConfigsRef.current, newSong.id);
+            if (isFirstSong && defaultCfg && isConfigDifferentFromDefault(defaultCfg)) {
+              nextCfg = { ...defaultCfg };
+              setMidiConfigs((prev) => {
+                const updated = updateMidiSongConfig(prev, newSong.id, defaultCfg);
+                saveMidiConfigsToStorage(updated);
+                return updated;
+              });
+            }
             applyConfigToEngine(nextCfg);
+            saveSelectedMidiIdToStorage(newSong.id);
             setEditingBpm(false);
             setPickingFirstNoteTarget(null);
             setSelectedKeyForAssign(nextCfg.baseNote);
             setCustomMidis((prev) => [...prev, newSong]);
             setSelectedSongId(newSong.id);
-            scrollToNote(nextCfg.baseNote, 'smooth');
+            scrollToNote(
+              nextCfg.slicer1BaseNoteMode === 'custom'
+                ? (nextCfg.slicer1CustomBaseNote ?? nextCfg.baseNote)
+                : nextCfg.baseNote,
+              'smooth'
+            );
             setSnapshot({
               isPlaying: false,
               isPaused: false,
@@ -1504,7 +1663,7 @@ export function TeloletView({
           isPlaying={snapshot.isPlaying}
           isPaused={snapshot.isPaused}
           activeNotes={snapshot.activeNotes}
-          baseNote={baseNote}
+          baseNote={slicer1SlotActive || slicer2SlotActive ? combinedSlicerRange.minNote : baseNote}
           activeKeyCount={activeKeyCount}
           transpose={transpose}
           autoFit48={autoFit48}
@@ -1814,9 +1973,9 @@ export function TeloletView({
                   return next;
                 });
               }}
-              settings={slicerSettings}
+              settings={effectiveSlicer1Settings}
               activeSliceIndices={snapshot.activeSliceIndices}
-              onChangeSettings={setSlicerSettings}
+              onChangeSettings={handleChangeSlicer1Settings}
               onPreviewSliceStart={(idx) => {
                 previewHeldRef.current = true;
                 teloletEngine.previewSlice(idx, () => !previewHeldRef.current, 0);
@@ -1842,7 +2001,7 @@ export function TeloletView({
               songBaseNote={baseNote}
               slicer1BaseNote={slicer1BaseNote}
               slicer1Count={slicerSettings.slices.length}
-              settings={slicer2Settings}
+              settings={effectiveSlicer2Settings}
               activeSliceIndices={snapshot.activeSliceIndices2}
               showAttackSlider
               isPickingFirstNote={pickingFirstNoteTarget === 'slicer2'}
@@ -1854,7 +2013,7 @@ export function TeloletView({
                   return next;
                 });
               }}
-              onChangeSettings={setSlicer2Settings}
+              onChangeSettings={handleChangeSlicer2Settings}
               onPreviewSliceStart={(idx) => {
                 preview2HeldRef.current = true;
                 teloletEngine.previewSlice(idx, () => !preview2HeldRef.current, 1);
@@ -2371,7 +2530,23 @@ export function TeloletView({
                   MIN_BPM,
                   Math.min(MAX_BPM, Math.round(Math.max(20, song.bpm) * songCfg.speed))
                 );
-                const hasCustomBase = songCfg.baseNote !== DEFAULT_MIDI_SONG_CONFIG.baseNote;
+                const songS1Note = resolveSlicerSlotBaseNote(
+                  songCfg.baseNote,
+                  0,
+                  songCfg.slicer1BaseNoteMode === 'custom' ? 'custom' : 'same',
+                  songCfg.slicer1CustomBaseNote ?? songCfg.baseNote
+                );
+                const displayedFirstNote = slicer1SlotActive ? songS1Note : songCfg.baseNote;
+                const songS2Note = resolveSlicerSlotBaseNote(
+                  songCfg.baseNote,
+                  slicerSettings.slices.length,
+                  songCfg.slicer2BaseNoteMode ?? 'same',
+                  songCfg.slicer2CustomBaseNote ?? songCfg.baseNote,
+                  songS1Note
+                );
+                const hasCustomBase =
+                  displayedFirstNote !== DEFAULT_MIDI_SONG_CONFIG.baseNote ||
+                  (slicer2SlotActive && (songCfg.slicer2BaseNoteMode ?? 'same') !== 'same');
                 return (
                   <tr
                     key={song.id}
@@ -2418,7 +2593,10 @@ export function TeloletView({
                           {midiNoteToName(song.minNote)}–{midiNoteToName(song.maxNote)}
                           <span aria-hidden="true" className="mx-1.5 text-[#4B5563]">·</span>
                           <span className={hasCustomBase ? 'text-amber-300/90' : 'text-[#6B7280]'}>
-                            1st: {midiNoteToName(songCfg.baseNote)}
+                            1st: {midiNoteToName(displayedFirstNote)}
+                            {slicer2SlotActive && (songCfg.slicer2BaseNoteMode ?? 'same') !== 'same'
+                              ? ` · S2: ${midiNoteToName(songS2Note)}`
+                              : ''}
                           </span>
                           {songCfg.transpose !== 0 && (
                             <>

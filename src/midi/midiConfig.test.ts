@@ -84,3 +84,36 @@ test('removeMidiSongConfig deletes only the specified song config', () => {
   assert.equal(getMidiSongConfig(after, 'song-b').baseNote, 62);
   assert.deepEqual(getMidiSongConfig(after, 'song-a'), DEFAULT_MIDI_SONG_CONFIG);
 });
+
+test('per-MIDI Slicer 1 and Slicer 2 first-note configs stay isolated across songs', () => {
+  let map = updateMidiSongConfig({}, 'midi-1', {
+    baseNote: 48,
+    slicer1BaseNoteMode: 'custom',
+    slicer1CustomBaseNote: 53,
+    slicer2BaseNoteMode: 'after-slicer1',
+  });
+  map = updateMidiSongConfig(map, 'midi-2', {
+    baseNote: 60,
+    slicer1BaseNoteMode: 'same',
+    slicer2BaseNoteMode: 'custom',
+    slicer2CustomBaseNote: 72,
+  });
+
+  const cfg1 = getMidiSongConfig(map, 'midi-1');
+  const cfg2 = getMidiSongConfig(map, 'midi-2');
+
+  assert.equal(cfg1.baseNote, 48);
+  assert.equal(cfg1.slicer1BaseNoteMode, 'custom');
+  assert.equal(cfg1.slicer1CustomBaseNote, 53);
+  assert.equal(cfg1.slicer2BaseNoteMode, 'after-slicer1');
+
+  assert.equal(cfg2.baseNote, 60);
+  assert.equal(cfg2.slicer1BaseNoteMode, 'same');
+  assert.equal(cfg2.slicer2BaseNoteMode, 'custom');
+  assert.equal(cfg2.slicer2CustomBaseNote, 72);
+
+  // Serialization round-trip preserves all per-MIDI first-key settings
+  const roundTripped = parseMidiConfigsMap(JSON.stringify(map));
+  assert.deepEqual(roundTripped['midi-1'], cfg1);
+  assert.deepEqual(roundTripped['midi-2'], cfg2);
+});

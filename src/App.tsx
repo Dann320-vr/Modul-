@@ -33,20 +33,6 @@ function isCapacitorNativeApp(): boolean {
   );
 }
 
-function isElectronDesktopApp(): boolean {
-  if (typeof window === 'undefined') return false;
-  return Boolean(
-    (window as unknown as { cabdeckDesktop?: { isDesktop?: boolean } }).cabdeckDesktop?.isDesktop
-  );
-}
-
-function isPcModeRequested(pathname: string, search: string): boolean {
-  const params = new URLSearchParams(search || '');
-  const cleanPath = (pathname || '/').replace(/\/+$/, '') || '/';
-  const pcParam = params.get('pc');
-  return pcParam === '1' || pcParam === 'true' || cleanPath === '/pc';
-}
-
 export default function App() {
   const initialLaunch = useMemo(
     () =>
@@ -56,15 +42,7 @@ export default function App() {
     []
   );
   const isNativeMobile = useMemo(() => isCapacitorNativeApp(), []);
-  const isElectronDesktop = useMemo(() => isElectronDesktopApp(), []);
-  const isExplicitPc = useMemo(
-    () =>
-      typeof window !== 'undefined' &&
-      isPcModeRequested(window.location.pathname, window.location.search),
-    []
-  );
-  const isRemoteOnly =
-    isNativeMobile || initialLaunch.isRemoteMode || (!isElectronDesktop && !isExplicitPc);
+  const isRemoteOnly = isNativeMobile || initialLaunch.isRemoteMode;
 
   const [prefs, setPrefs] = useState<PersistedPreferences>(() => loadPreferencesFromStorage());
   const [fxSettings, setFxSettings] = useState<AudioEffectsSettings>(() =>
